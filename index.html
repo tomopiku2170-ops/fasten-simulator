@@ -46,12 +46,12 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
   <header><div class="station"><span class="lamp"></span><div><small>ASSEMBLY LINE</small><strong>ねじ締め工程</strong></div></div><button id="sound" aria-label="音をミュート" aria-pressed="false" title="音の切り替え"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="sound-wave" d="M16 9q4 3 0 6m3-9q7 6 0 12"/><path class="sound-off" d="m16 9 5 6m0-6-5 6"/></svg></button></header>
   <aside id="production" aria-label="種類別の完成枚数"><div class="production-title">生産実績 <span>枚</span></div><div id="board-counts"></div></aside>
   <div id="hint" aria-live="polite">穴をタップして配置 <span>·</span> 長押しで一斉締結</div>
-  <div class="bottom"><span>LINE 01</span><span id="status">作業待機中</span><span>V0.5</span></div>
+  <div class="bottom"><span>LINE 01</span><span id="status">作業待機中</span><span>V0.6</span></div>
   <div id="error" hidden>WebGLを初期化できませんでした。ブラウザのハードウェアアクセラレーションを確認してください。</div>
   <details id="dev" hidden><summary>開発設定</summary><div id="controls"></div><button id="reset-settings">初期値に戻す</button></details>
   <script>
 (function(root){
-  const defaults={holdMs:220,turnsPerSecond:7.2,tightenSeconds:.825,startHeight:.36,seatSlowdown:.52,seatStart:.82,placementMs:115,exchangeSeconds:.85,exchangePause:.32,hitRadiusPx:44,touchHitRadiusPx:54,hitPaddingPx:16,touchHitPaddingPx:22,cameraAzimuth:12,cameraElevation:58,cameraDistance:12,cameraZoom:1,lightIntensity:1.05,fillIntensity:.42,masterVolume:.72,placementVolume:.55,contactVolume:.40,motorVolume:.43,finishVolume:.60,conveyorVolume:.48,ambientVolume:.12,motorPitch:1,bpm:100,kickVolume:.50,beatSync:true,startBeatSync:true,beatStartLead:.018,vibrate:true,maxPixelRatio:1.7,maxMobilePixelRatio:1.5,maxMobilePixels:900000};
+  const defaults={holdMs:125,placedHoldMs:95,turnsPerSecond:7.2,tightenSeconds:.825,startHeight:.36,seatSlowdown:.52,seatStart:.82,placementMs:115,exchangeSeconds:.6,exchangePause:.32,hitRadiusPx:44,touchHitRadiusPx:54,hitPaddingPx:16,touchHitPaddingPx:22,cameraAzimuth:12,cameraElevation:58,cameraDistance:12,cameraZoom:1,lightIntensity:1.05,fillIntensity:.42,masterVolume:.72,placementVolume:.55,contactVolume:.40,motorVolume:.43,finishVolume:.60,conveyorVolume:.30,ambientVolume:.12,motorPitch:1,bpm:100,kickVolume:.50,beatSync:true,startBeatSync:true,startBeatDivision:4,beatStartLead:.012,conveyorBeatSync:true,vibrate:true,maxPixelRatio:1.7,maxMobilePixelRatio:1.5,maxMobilePixels:900000};
   const cfg={...defaults};
   root.ScrewConfig={defaults,cfg};
   if(typeof module!=="undefined")module.exports={defaults,cfg};
@@ -77,28 +77,45 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
   function targetBeat(now,natural,period){const earliest=now+Math.max(.13,natural*.55);return Math.max(Math.ceil((earliest-1e-9)/period),Math.round((now+natural)/period))*period}
   function nextBeat(now,period,lead=.018){return Math.max(0,Math.ceil((now+Math.max(0,lead)-1e-9)/period)*period)}
   class Simulation{
-    constructor(config,emit=()=>{},rng=Math.random){this.config=config;this.emit=emit;this.rng=rng;this.count=0;this.countByType=BOARDS.map(()=>0);this.phase='work';this.exchange=0;this.offset=0;this.active=null;this.clock=0;this.bag=[];this.boardIndex=-1;this.finishTimings=[];this.startTimings=[];this.nextGroup=0;this.chooseBoard()}
+    constructor(config,emit=()=>{},rng=Math.random){this.config=config;this.emit=emit;this.rng=rng;this.count=0;this.countByType=BOARDS.map(()=>0);this.phase='work';this.exchange=0;this.exchangePlan=null;this.exchangeTimings=[];this.offset=0;this.active=null;this.clock=0;this.period=60/clamp(config.bpm||100,30,240);this.bag=[];this.boardIndex=-1;this.finishTimings=[];this.startTimings=[];this.nextGroup=0;this.chooseBoard()}
     chooseBoard(){if(!this.bag.length){this.bag=BOARDS.map((_,i)=>i);for(let i=this.bag.length-1;i>0;i--){let j=Math.floor(this.rng()*(i+1));[this.bag[i],this.bag[j]]=[this.bag[j],this.bag[i]]}if(this.bag[0]===this.boardIndex)[this.bag[0],this.bag[1]]=[this.bag[1],this.bag[0]]}this.boardIndex=this.bag.shift();this.resetHoles()}
     get board(){return BOARDS[this.boardIndex]}
     resetHoles(){this.holes=this.board.holes.map(([x,z],i)=>({id:i,x,z,state:'empty',progress:0,rotation:0,placedAge:1}));}
-    press(id,pointer){if(this.phase!=='work'||this.active||id===null||!this.holes[id]||this.holes[id].state==='done')return false;const h=this.holes[id];if(h.state==='empty'){h.state='placed';h.placedAge=0;this.emit('place',h)}this.active={id,pointer,elapsed:0,running:false,queued:false};return true}
+    // Reserve the start on pointerdown, not on a later animation frame. A tap
+    // cancels this reservation before it becomes audible or starts rotating.
+    press(id,pointer){
+      if(this.phase!=='work'||this.active||id===null||!this.holes[id]||this.holes[id].state==='done')return false;
+      const h=this.holes[id],c=this.config,now=this.clock,period=this.period,wasEmpty=h.state==='empty';
+      if(wasEmpty){h.state='placed';h.placedAge=0;this.emit('place',h)}
+      const hold=Math.max(.04,(wasEmpty?c.holdMs:(c.placedHoldMs??c.holdMs))/1000),grid=period/Math.max(1,Math.min(16,Math.round(c.startBeatDivision||1)));
+      const startTime=c.startBeatSync?nextBeat(now+hold,grid,c.beatStartLead):now+hold;
+      const endTravel=travelTime(1,c),group=this.holes.filter(h=>h.state==='placed').map(h=>({h,startTravel:travelTime(h.progress,c)}));
+      const natural=Math.max(.04,Math.max(...group.map(entry=>endTravel-entry.startTravel))*Math.max(.1,c.tightenSeconds));
+      const target=c.beatSync?targetBeat(startTime,natural,period):startTime+natural;
+      this.active={id,pointer,pressedAt:now,hold,notified:false,running:false,queued:true,startTime,endTravel,group,groupId:++this.nextGroup,target,period,grid};
+      this.emit('queue',h,{start:startTime,target,count:group.length,period,grid});return true
+    }
     release(pointer){const a=this.active;if(!a||(pointer!==undefined&&a.pointer!==pointer))return false;if(a.running){for(const entry of a.group)if(entry.h.state==='turning')entry.h.state='placed';this.emit('stop',this.holes[a.id])}else if(a.queued){this.emit('cancel',this.holes[a.id])}this.active=null;return true}
-    update(dt,beatNow,beatPeriod){const c=this.config;dt=clamp(dt,0,.1);this.clock=Number.isFinite(beatNow)?beatNow:this.clock+dt;const now=this.clock,period=beatPeriod||60/clamp(c.bpm||100,30,240);for(const h of this.holes)h.placedAge=Math.min(1,h.placedAge+dt);
+    planExchange(finish,now,period){
+      const c=this.config,sync=c.conveyorBeatSync,pause=Math.max(0,c.exchangePause),travel=Math.max(.05,c.exchangeSeconds);
+      const start=sync?nextBeat(Math.max(finish+Math.max(1,Math.round(pause/period))*period,now+Math.max(.012,c.beatStartLead)),period,0):now+pause;
+      const leg=sync?Math.max(1,Math.round(travel/period))*period:travel;
+      this.exchangePlan={start,switchAt:start+leg,end:start+2*leg,leg,period};
+      this.emit('exchangeQueue',this.exchangePlan);
+    }
+    update(dt,beatNow,beatPeriod){const c=this.config;dt=clamp(dt,0,.1);this.clock=Number.isFinite(beatNow)?beatNow:this.clock+dt;const now=this.clock,period=beatPeriod||60/clamp(c.bpm||100,30,240);this.period=period;for(const h of this.holes)h.placedAge=Math.min(1,h.placedAge+dt);
       if(this.phase!=='work'){
-        this.exchange+=dt;const t=this.exchange;if(this.phase==='pause'&&t>=c.exchangePause){this.phase='out';this.exchange=0;this.emit('conveyor','out')}
-        else if(this.phase==='out'){this.offset=smooth(Math.min(1,t/c.exchangeSeconds))*7.2;if(t>=c.exchangeSeconds){this.chooseBoard();this.phase='in';this.exchange=0;this.offset=-7.2;this.emit('conveyor','in')}}
-        else if(this.phase==='in'){this.offset=-7.2*(1-smooth(Math.min(1,t/c.exchangeSeconds)));if(t>=c.exchangeSeconds){this.offset=0;this.phase='work';this.exchange=0;this.emit('ready')}}return;
+        const p=this.exchangePlan;if(!p)return;
+        const mark=(kind,target)=>{this.exchangeTimings.push({kind,target,actual:now,period:p.period});if(this.exchangeTimings.length>200)this.exchangeTimings.shift()};
+        if(this.phase==='pause'&&now>=p.start-1e-9){this.phase='out';mark('out',p.start);this.emit('conveyor','out')}
+        if(this.phase==='out'){this.offset=smooth(clamp((now-p.start)/p.leg,0,1))*7.2;if(now>=p.switchAt-1e-9){this.chooseBoard();this.phase='in';this.offset=-7.2;mark('in',p.switchAt);this.emit('conveyor','in')}}
+        if(this.phase==='in'){this.offset=-7.2*(1-smooth(clamp((now-p.switchAt)/p.leg,0,1)));if(now>=p.end-1e-9){this.offset=0;this.phase='work';this.exchange=0;this.exchangePlan=null;mark('ready',p.end);this.emit('ready')}}return;
       }
-      if(!this.active)return;const a=this.active,h=this.holes[a.id];a.elapsed+=dt;
-      if(!a.running&&!a.queued&&a.elapsed>=c.holdMs/1000){
-        a.queued=true;a.startTime=c.startBeatSync?nextBeat(now,period,c.beatStartLead):now;a.endTravel=travelTime(1,c);a.group=this.holes.filter(h=>h.state==='placed').map(h=>({h,startTravel:travelTime(h.progress,c)}));a.groupId=++this.nextGroup;
-        const maxTravel=Math.max(...a.group.map(entry=>a.endTravel-entry.startTravel));const natural=Math.max(.04,maxTravel*Math.max(.1,c.tightenSeconds));
-        a.target=c.beatSync?targetBeat(a.startTime,natural,period):a.startTime+natural;a.period=period;
-        this.emit('queue',h,{start:a.startTime,target:a.target,count:a.group.length,period});
-      }
+      if(!this.active)return;const a=this.active,h=this.holes[a.id];
+      if(!a.notified&&now>=a.pressedAt+a.hold-1e-9){a.notified=true;if(now<a.startTime-1e-9)this.emit('hold',h)}
       if(a.queued&&!a.running&&now>=a.startTime-1e-9){
         a.running=true;for(const entry of a.group)entry.h.state='turning';
-        this.startTimings.push({target:a.startTime,actual:now,period:a.period,board:this.board.id,group:a.groupId,count:a.group.length});
+        this.startTimings.push({target:a.startTime,actual:now,period:a.period,grid:a.grid,pressedAt:a.pressedAt,latency:a.startTime-a.pressedAt,board:this.board.id,group:a.groupId,count:a.group.length});
         if(this.startTimings.length>200)this.startTimings.shift();
         this.emit('contact',h,a.group.length);this.emit('start',h,a.target,a.group.length);
       }
@@ -110,7 +127,7 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
         for(const entry of a.group){const g=entry.h;g.progress=1;g.rotation=turns;g.state='done';this.finishTimings.push({target:a.target,actual:now,period:a.period,board:this.board.id,hole:g.id,group:a.groupId,start:a.startTime});}
         if(this.finishTimings.length>200)this.finishTimings.splice(0,this.finishTimings.length-200);
         this.emit('stop',h);this.emit('finish',h,a.target,a.group.length);this.active=null;
-        if(this.holes.every(v=>v.state==='done')){this.count++;this.countByType[this.boardIndex]++;this.phase='pause';this.exchange=0;this.emit('complete',this.count)}
+        if(this.holes.every(v=>v.state==='done')){this.count++;this.countByType[this.boardIndex]++;this.phase='pause';this.exchange=0;this.emit('complete',this.count);this.planExchange(a.target,now,a.period)}
       }
     }
     height(h){const settle=Math.max(0,1-h.placedAge/(this.config.placementMs/1000));return this.config.startHeight*(1-h.progress)+settle*settle*.35}
@@ -124,7 +141,19 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
 (function(root){
   const RATE=44100;
   function random(seed){return()=>{seed=(1664525*seed+1013904223)>>>0;return seed/4294967296*2-1}}
+  // A single continuous belt roll, with no impact transient at the handover.
+  // The gentle amplitude swell follows the same beat period as the kick.
+  function conveyorClip(rate=RATE,duration=1.2,period=.6){
+    const n=Math.max(1,Math.round(rate*duration)),arr=new Float32Array(n),rnd=random(7193);let low=0,mid=0;
+    for(let i=0;i<n;i++){const t=i/rate,noise=rnd();low+=.035*(noise-low);mid+=.14*(noise-mid);
+      const e=Math.max(0,Math.min(1,t/.035,(duration-t)/.060));
+      const pulse=.87+.13*Math.cos(2*Math.PI*t/period);
+      const roll=.22*low+.12*(mid-low)+.11*Math.sin(2*Math.PI*73*t)+.032*Math.sin(2*Math.PI*146*t)+.035*mid*Math.sin(2*Math.PI*23*t);
+      arr[i]=Math.tanh(roll*e*pulse);
+    }return arr;
+  }
   function clip(kind,rate=RATE){
+    if(kind==='conveyor')return conveyorClip(rate);
     const length={place:.17,contact:.09,finish:.19,stop:.09,conveyor:.65,ambient:3,motor:.5,kick:.35}[kind];const arr=new Float32Array(Math.round(rate*length));const rnd=random(345+kind.length*913);let low=0;
     const ring=(t,f,decay)=>Math.sin(2*Math.PI*f*t)*Math.exp(-t/decay);
     for(let i=0;i<arr.length;i++){const t=i/rate,n=rnd();low+=.055*(n-low);const hi=n-low;let y=0;
@@ -132,7 +161,6 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
       if(kind==='contact')y=(.36*ring(t,1200,.011)+.25*ring(t,2700,.009)+.36*hi*Math.exp(-t/.005))*(1-Math.exp(-t/.0005));
       if(kind==='finish')y=(.48*ring(t,740,.014)+.23*ring(t,1610,.025)+.29*ring(t,3200,.019)+.4*hi*Math.exp(-t/.009))*(1-Math.exp(-t/.0005))+(t>.018?.13*ring(t-.018,4600,.016):0);
       if(kind==='stop')y=.22*hi*Math.exp(-t/.015)*(1-Math.exp(-t/.001))+.12*ring(t,350,.023);
-      if(kind==='conveyor'){const e=Math.min(1,t/.04)*Math.max(0,1-t/length);y=e*(.23*low+.13*Math.sin(2*Math.PI*84*t)+.08*Math.sin(2*Math.PI*168*t)+.05*hi*(.5+.5*Math.cos(2*Math.PI*26*t)))+.23*ring(t,550,.035)}
       if(kind==='ambient')y=.14*Math.sin(2*Math.PI*60*t)+.075*Math.sin(2*Math.PI*120*t)+.13*low+.025*Math.sin(2*Math.PI*180*t);
       if(kind==='motor'){const pulse=.72+.28*Math.sin(2*Math.PI*38*t);y=pulse*(.44*Math.sin(2*Math.PI*420*t)+.23*Math.sin(2*Math.PI*840*t)+.09*Math.sin(2*Math.PI*1260*t)+.16*hi+.10*low)}
       if(kind==='kick'){const phase=2*Math.PI*(49*t+112*.028*(1-Math.exp(-t/.028)));y=(.92*Math.sin(phase)*Math.exp(-t/.105)+.16*hi*Math.exp(-t/.006))*(1-Math.exp(-t/.001));y*=Math.min(1,(length-t)/.035)}
@@ -143,12 +171,24 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
   }
   function kickLoop(rate,bpm){const frames=Math.round(rate*60/Math.max(30,Math.min(240,bpm))),kick=clip('kick',rate),pcm=new Float32Array(frames*4);for(let i=0;i<4;i++)pcm.set(kick.subarray(0,frames),i*frames);return {pcm,period:frames/rate}}
   class WorkshopAudio{
-    constructor(cfg){this.cfg=cfg;this.ctx=null;this.muted=false;this.motor=null;this.active=false;this.eventLog=[];this.buffers={};this.origin=null;this.beatPeriod=60/cfg.bpm;this.pendingFinish=null;this.pendingContact=null;this.pendingStart=null;this.scheduledFinishes=[];this.scheduledStarts=[]}
-    unlock(){if(this.ctx){if(this.ctx.state==='suspended')this.ctx.resume().catch(()=>{});return}const AC=root.AudioContext||root.webkitAudioContext;if(!AC)return;try{this.ctx=new AC();const c=this.ctx;this.master=c.createGain();this.master.gain.value=this.muted?0:this.cfg.masterVolume;this.master.connect(c.destination);for(const name of ['place','contact','finish','stop','conveyor','ambient','motor']){const b=c.createBuffer(1,Math.round(c.sampleRate*({place:.17,contact:.09,finish:.19,stop:.09,conveyor:.65,ambient:3,motor:.5}[name])),c.sampleRate);b.copyToChannel(clip(name,c.sampleRate),0);this.buffers[name]=b}this.ambient=this.makeLoop('ambient',this.cfg.ambientVolume);this.restartBeat();c.resume().catch(()=>{});}catch(e){console.warn('Audio initialization:',e)}}
+    constructor(cfg){this.cfg=cfg;this.ctx=null;this.muted=false;this.motor=null;this.conveyor=null;this.active=false;this.eventLog=[];this.buffers={};this.origin=null;this.beatPeriod=60/cfg.bpm;this.pendingFinish=null;this.pendingContact=null;this.pendingStart=null;this.scheduledFinishes=[];this.scheduledStarts=[];this.scheduledConveyors=[]}
+    unlock(){if(this.ctx){if(this.ctx.state==='suspended')this.ctx.resume().catch(()=>{});return}const AC=root.AudioContext||root.webkitAudioContext;if(!AC)return;try{this.ctx=new AC();const c=this.ctx;this.master=c.createGain();this.master.gain.value=this.muted?0:this.cfg.masterVolume;this.master.connect(c.destination);for(const name of ['place','contact','finish','stop','ambient','motor']){const pcm=clip(name,c.sampleRate),b=c.createBuffer(1,pcm.length,c.sampleRate);b.copyToChannel(pcm,0);this.buffers[name]=b}this.ambient=this.makeLoop('ambient',this.cfg.ambientVolume);this.restartBeat();c.resume().catch(()=>{});}catch(e){console.warn('Audio initialization:',e)}}
     restartBeat(){if(!this.ctx)return;const c=this.ctx;if(this.kick){try{this.kick.s.stop()}catch{}this.kick.s.disconnect();this.kick.g.disconnect()}const loop=kickLoop(c.sampleRate,this.cfg.bpm);this.beatPeriod=loop.period;this.origin=c.currentTime+.05;this.beatBpm=this.cfg.bpm;const b=c.createBuffer(1,loop.pcm.length,c.sampleRate);b.copyToChannel(loop.pcm,0);const s=c.createBufferSource(),g=c.createGain();s.buffer=b;s.loop=true;g.gain.value=this.cfg.kickVolume;s.connect(g).connect(this.master);s.start(this.origin);this.kick={s,g};}
     get clock(){return this.ctx&&this.origin!==null?this.ctx.currentTime-this.origin:null}
     play(kind,volume,pitch=1){this.eventLog.push(kind);if(this.eventLog.length>500)this.eventLog.shift();if(!this.ctx||!this.buffers[kind])return;const c=this.ctx,s=c.createBufferSource(),g=c.createGain();s.buffer=this.buffers[kind];s.playbackRate.value=pitch;g.gain.value=volume;s.connect(g).connect(this.master);s.start();s.onended=()=>{s.disconnect();g.disconnect()}}
     makeLoop(name,volume){const c=this.ctx,s=c.createBufferSource(),g=c.createGain();s.buffer=this.buffers[name];s.loop=true;g.gain.value=volume;s.connect(g).connect(this.master);s.start();return {s,g}}
+    cancelConveyor(){if(!this.conveyor)return;const {s}=this.conveyor;this.conveyor=null;try{s.stop()}catch{}}
+    reserveConveyor({start,switchAt,end,period}){
+      this.cancelConveyor();if(!this.ctx||this.origin===null)return;
+      const c=this.ctx,pcm=conveyorClip(c.sampleRate,end-start,period),b=c.createBuffer(1,pcm.length,c.sampleRate);b.copyToChannel(pcm,0);
+      const s=c.createBufferSource(),g=c.createGain(),t=Math.max(c.currentTime,this.origin+start),e=this.origin+end;
+      if(t>=e)return;
+      s.buffer=b;g.gain.value=this.cfg.conveyorVolume;s.connect(g).connect(this.master);
+      s.start(t,Math.max(0,t-this.origin-start));s.stop(e);this.conveyor={s,g};
+      s.onended=()=>{s.disconnect();g.disconnect();if(this.conveyor?.s===s)this.conveyor=null};
+      this.eventLog.push('conveyor');this.scheduledConveyors.push({target:start,scheduled:t-this.origin,switchAt,end,scheduledEnd:e-this.origin,period});
+      if(this.scheduledConveyors.length>200)this.scheduledConveyors.shift();
+    }
     // Schedule contact, motor and finish against the same audio-clock origin as the kick.
     reserve({start,target,count=1}){this.stop(false);this.pendingStart={target:start,scheduled:null};if(!this.ctx)return;const c=this.ctx,now=c.currentTime,t=Math.max(now,this.origin+start),end=Math.max(t+.001,this.origin+target);
       this.groupGain=Math.min(1.26,1+.05*(count-1));const s=c.createBufferSource(),g=c.createGain();s.buffer=this.buffers.motor;s.loop=true;g.gain.value=0;g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(this.cfg.motorVolume*this.groupGain,t+.006);s.connect(g).connect(this.master);s.start(t);s.stop(end);s.onended=()=>{s.disconnect();g.disconnect()};this.motor={s,g,start:t};
@@ -163,7 +203,7 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
     mute(value){this.muted=value;this.sync()}
     sync(){if(!this.ctx)return;this.master.gain.setTargetAtTime(this.muted?0:this.cfg.masterVolume,this.ctx.currentTime,.02);if(this.ambient)this.ambient.g.gain.setTargetAtTime(this.cfg.ambientVolume,this.ctx.currentTime,.1);if(this.beatBpm!==this.cfg.bpm)this.restartBeat();if(this.kick)this.kick.g.gain.setTargetAtTime(this.cfg.kickVolume,this.ctx.currentTime,.05)}
   }
-  root.ScrewAudio={WorkshopAudio,clip,RATE,kickLoop};if(typeof module!=='undefined')module.exports={clip,RATE,kickLoop};
+  root.ScrewAudio={WorkshopAudio,clip,RATE,kickLoop,conveyorClip};if(typeof module!=='undefined')module.exports={WorkshopAudio,clip,RATE,kickLoop,conveyorClip};
 })(typeof window!=='undefined'?window:globalThis);
 
 </script><script>
@@ -345,18 +385,18 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
 </script><script>
 (function(){
   const {cfg,defaults}=window.ScrewConfig,{Simulation,BOARDS}=window.ScrewSimulation,{WorkshopAudio}=window.ScrewAudio;const qs=new URLSearchParams(location.search);const canvas=document.getElementById('workbench'),audio=new WorkshopAudio(cfg);let renderer,sim,prev=performance.now(),frameCount=0,statsStart=prev;const status=document.getElementById('status'),hint=document.getElementById('hint'),sound=document.getElementById('sound'),hud=document.getElementById('board-counts');
-  function event(name,h,load,speed){switch(name){case'place':audio.play('place',cfg.placementVolume,1+(h.id-1.5)*.035);status.textContent='ネジ配置済み';break;case'queue':audio.reserve(load);hint.classList.add('hide');status.textContent='ビート待ち';break;case'cancel':audio.stop(false);status.textContent='作業待機中';break;case'contact':break;case'start':audio.start();hint.classList.add('hide');status.textContent='作業中';break;case'motor':audio.load(load,speed);break;case'stop':audio.stop(true,h.state==='done');status.textContent='作業待機中';break;case'finish':audio.finish(load);if(cfg.vibrate&&navigator.vibrate)try{navigator.vibrate(24)}catch{}status.textContent='締結完了';break;case'complete':status.textContent='搬出準備';break;case'conveyor':audio.play('conveyor',cfg.conveyorVolume,h==='in'?1.12:1);status.textContent=h==='in'?'基板搬入中':'基板搬出中';break;case'ready':status.textContent='作業待機中';break}}
+  function event(name,h,load,speed){switch(name){case'place':audio.play('place',cfg.placementVolume,1+(h.id-1.5)*.035);status.textContent='ネジ配置済み';break;case'queue':audio.reserve(load);break;case'hold':status.textContent='ビート待ち';break;case'cancel':audio.stop(false);status.textContent='作業待機中';break;case'contact':break;case'start':audio.start();hint.classList.add('hide');status.textContent='作業中';break;case'motor':audio.load(load,speed);break;case'stop':audio.stop(true,h.state==='done');status.textContent='作業待機中';break;case'finish':audio.finish(load);if(cfg.vibrate&&navigator.vibrate)try{navigator.vibrate(24)}catch{}status.textContent='締結完了';break;case'complete':status.textContent='搬出準備';break;case'exchangeQueue':audio.reserveConveyor(h);break;case'conveyor':status.textContent=h==='in'?'基板搬入中':'基板搬出中';break;case'ready':status.textContent='作業待機中';break}}
   try{renderer=new window.ScrewRenderer(canvas,cfg)}catch(e){document.getElementById('error').hidden=false;console.error(e);return}sim=new Simulation(cfg,event);
   const rows=BOARDS.map((b,i)=>{const r=document.createElement('div');r.className='board-row';r.style.setProperty('--board-color',b.color);const tag=document.createElement('span');tag.className='board-tag';tag.textContent=b.id;const name=document.createElement('span');name.className='board-name';name.textContent=b.name;const count=document.createElement('b');count.className='board-num';count.textContent='0000';r.append(tag,name,count);hud.append(r);return{r,count}});
   let lastCount=-1,lastBoard=-1;function ui(){if(lastCount!==sim.count){rows.forEach(({count},i)=>count.textContent=String(sim.countByType[i]).padStart(4,'0'));lastCount=sim.count}if(lastBoard!==sim.boardIndex){rows.forEach(({r},i)=>{r.classList.toggle('current',sim.boardIndex===i);r.setAttribute('aria-current',sim.boardIndex===i?'true':'false')});lastBoard=sim.boardIndex}}
   function clockUpdate(dt){sim.update(dt,audio.clock,audio.ctx?audio.beatPeriod:60/cfg.bpm)}
   function tick(t){const dt=Math.min((t-prev)/1000,.10);prev=t;clockUpdate(dt);renderer.render(sim);ui();frameCount++;if(t-statsStart>1000){window.__fps=Math.round(frameCount*1000/(t-statsStart));frameCount=0;statsStart=t}requestAnimationFrame(tick)}
   function end(e){if(sim.active?.queued&&audio.clock!==null)clockUpdate(0);if(sim.release(e?.pointerId)){if(sim.phase==='work')status.textContent='作業待機中'}if(e&&canvas.hasPointerCapture(e.pointerId))try{canvas.releasePointerCapture(e.pointerId)}catch{}}
-  canvas.addEventListener('pointerdown',e=>{if(e.button!==0||e.isPrimary===false)return;e.preventDefault();audio.unlock();const r=canvas.getBoundingClientRect();renderer.resize();const id=renderer.hit(sim,e.clientX-r.left,e.clientY-r.top,e.pointerType);if(sim.press(id,e.pointerId)){try{canvas.setPointerCapture(e.pointerId)}catch{}}},{passive:false});
+  canvas.addEventListener('pointerdown',e=>{if(e.button!==0||e.isPrimary===false)return;e.preventDefault();audio.unlock();clockUpdate(0);const r=canvas.getBoundingClientRect();renderer.resize();const id=renderer.hit(sim,e.clientX-r.left,e.clientY-r.top,e.pointerType);if(sim.press(id,e.pointerId)){try{canvas.setPointerCapture(e.pointerId)}catch{}}},{passive:false});
   canvas.addEventListener('pointerup',end);canvas.addEventListener('pointercancel',end);canvas.addEventListener('lostpointercapture',end);window.addEventListener('blur',()=>sim.release());document.addEventListener('visibilitychange',()=>{if(document.hidden){sim.release();if(audio.ctx)audio.ctx.suspend().catch(()=>{})}else if(audio.ctx)audio.ctx.resume().catch(()=>{})});document.addEventListener('contextmenu',e=>e.preventDefault());document.addEventListener('dragstart',e=>e.preventDefault());canvas.addEventListener('touchmove',e=>e.preventDefault(),{passive:false});canvas.addEventListener('gesturestart',e=>e.preventDefault(),{passive:false});window.addEventListener('orientationchange',()=>end());window.addEventListener('pagehide',()=>{end();if(audio.ctx)audio.ctx.suspend().catch(()=>{})});
   sound.addEventListener('click',()=>{audio.unlock();audio.mute(!audio.muted);sound.setAttribute('aria-pressed',String(audio.muted));sound.setAttribute('aria-label',audio.muted?'音を有効にする':'音をミュート')});
-  if(qs.has('dev')){const panel=document.getElementById('dev'),controls=document.getElementById('controls');panel.hidden=false;for(const [key,val] of Object.entries(defaults)){const label=document.createElement('label');label.textContent=key;const input=document.createElement('input');input.type=typeof val==='boolean'?'checkbox':'number';if(input.type==='checkbox')input.checked=val;else{input.value=val;input.step='any';input.min=key==='cameraAzimuth'?-180:0;if(key==='bpm'){input.min=30;input.max=240}}input.addEventListener('change',()=>{if(key==='bpm'||key==='beatSync'||key==='startBeatSync'||key==='beatStartLead')sim.release();if(input.type==='checkbox')cfg[key]=input.checked;else if(Number.isFinite(input.valueAsNumber))cfg[key]=key==='bpm'?Math.max(30,Math.min(240,input.valueAsNumber)):input.valueAsNumber;audio.sync()});label.append(input);controls.append(label)}document.getElementById('reset-settings').onclick=()=>location.reload()}
-  if(qs.has('test'))window.__screwTest={sim,audio,cfg,renderer,selectBoard:i=>{if(!BOARDS[i])return;sim.release();sim.boardIndex=i;sim.resetHoles();sim.phase='work';sim.offset=0;ui()},holes:()=>sim.holes.map(h=>({...h,...renderer.project(h.x+sim.offset,window.ScrewGeometry.BOARD_Y+(h.state==='empty'?0:sim.height(h)+.07),h.z)})),snapshot:()=>({phase:sim.phase,count:sim.count,board:sim.board.id,countByType:[...sim.countByType],holes:sim.holes.map(h=>({state:h.state,progress:h.progress,rotation:h.rotation})),audio:[...audio.eventLog],muted:audio.muted,audioActive:audio.active,beatTimings:sim.finishTimings,scheduledFinishes:audio.scheduledFinishes,startTimings:sim.startTimings,scheduledStarts:audio.scheduledStarts,fps:window.__fps||0})};
+  if(qs.has('dev')){const panel=document.getElementById('dev'),controls=document.getElementById('controls');panel.hidden=false;for(const [key,val] of Object.entries(defaults)){const label=document.createElement('label');label.textContent=key;const input=document.createElement('input');input.type=typeof val==='boolean'?'checkbox':'number';if(input.type==='checkbox')input.checked=val;else{input.value=val;input.step='any';input.min=key==='cameraAzimuth'?-180:0;if(key==='bpm'){input.min=30;input.max=240}}input.addEventListener('change',()=>{if(key==='bpm'&&sim.phase!=='work'){input.value=cfg.bpm;return}if(['bpm','beatSync','startBeatSync','startBeatDivision','beatStartLead','holdMs','placedHoldMs'].includes(key))sim.release();if(input.type==='checkbox')cfg[key]=input.checked;else if(Number.isFinite(input.valueAsNumber))cfg[key]=key==='bpm'?Math.max(30,Math.min(240,input.valueAsNumber)):input.valueAsNumber;audio.sync()});label.append(input);controls.append(label)}document.getElementById('reset-settings').onclick=()=>location.reload()}
+  if(qs.has('test'))window.__screwTest={sim,audio,cfg,renderer,selectBoard:i=>{if(!BOARDS[i])return;sim.release();audio.cancelConveyor();sim.exchangePlan=null;sim.boardIndex=i;sim.resetHoles();sim.phase='work';sim.offset=0;ui()},holes:()=>sim.holes.map(h=>({...h,...renderer.project(h.x+sim.offset,window.ScrewGeometry.BOARD_Y+(h.state==='empty'?0:sim.height(h)+.07),h.z)})),snapshot:()=>({phase:sim.phase,count:sim.count,board:sim.board.id,countByType:[...sim.countByType],holes:sim.holes.map(h=>({state:h.state,progress:h.progress,rotation:h.rotation})),audio:[...audio.eventLog],muted:audio.muted,audioActive:audio.active,beatTimings:sim.finishTimings,scheduledFinishes:audio.scheduledFinishes,startTimings:sim.startTimings,scheduledStarts:audio.scheduledStarts,exchangeTimings:sim.exchangeTimings,scheduledConveyors:audio.scheduledConveyors,fps:window.__fps||0})};
   ui();requestAnimationFrame(tick);
 })();
 
@@ -371,7 +411,7 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
   async function partial(i){ev('pointerdown',i);await until(()=>sim.active?.running);await wait(95);ev('pointerup',i);await wait(90)}
   function capture(){renderer.render(sim);const img=document.createElement('canvas');img.width=canvas.width;img.height=canvas.height;const ctx=img.getContext('2d');ctx.drawImage(canvas,0,0);const k=img.width/renderer.width;ctx.scale(k,k);ctx.fillStyle='#172123d9';ctx.fillRect(20,18,195,172);ctx.fillStyle='#aac6a0';ctx.font='12px sans-serif';ctx.fillText('ASSEMBLY LINE 01',34,39);ctx.fillStyle='#e8eeeb';ctx.font='bold 20px sans-serif';ctx.fillText('生産実績',34,65);ctx.font='16px monospace';window.ScrewBoards.forEach((b,i)=>{ctx.fillStyle=b.color;ctx.fillRect(34,80+i*24,18,18);ctx.fillStyle='#fff';ctx.fillText(b.id+' '+b.name+'  '+String(sim.countByType[i]).padStart(4,'0'),37,94+i*24)});return img.toDataURL('image/png')}
   run.onclick=async()=>{run.disabled=true;try{
-    audio.unlock();x.selectBoard(3);sim.bag=sim.bag.filter(i=>i!==3);const before=sim.count,typeBefore=sim.boardIndex,countsBefore=[...sim.countByType],nHoles=sim.holes.length;audio.eventLog.length=0;sim.finishTimings.length=0;audio.scheduledFinishes.length=0;sim.startTimings.length=0;audio.scheduledStarts.length=0;
+    audio.unlock();x.selectBoard(3);sim.bag=sim.bag.filter(i=>i!==3);const before=sim.count,typeBefore=sim.boardIndex,countsBefore=[...sim.countByType],nHoles=sim.holes.length;audio.eventLog.length=0;sim.finishTimings.length=0;audio.scheduledFinishes.length=0;sim.startTimings.length=0;audio.scheduledStarts.length=0;sim.exchangeTimings.length=0;audio.scheduledConveyors.length=0;
     await tap(0);await tap(0);check('T-01',sim.holes[0].state==='placed'&&audio.eventLog.filter(v=>v==='place').length===1,'タップ2回 / 配置1本');
     await partial(0);const p0=sim.holes[0].progress;check('T-02',p0>0&&p0<1&&sim.holes[0].rotation>0&&sim.holes[0].state==='placed','先行1本の途中停止');
     await partial(1);const p1=sim.holes[1].progress;check('T-03',p1>0&&p1<1&&sim.holes[0].progress>p0&&sim.holes.slice(2).every(h=>h.state==='empty'),'空穴長押しで配置・既設ネジも回転');
@@ -382,8 +422,11 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
     const target=sim.active?.target;await until(()=>!sim.active);ev('pointerup',2);const times=[...sim.finishTimings],scheduled=[...audio.scheduledFinishes];check('T-06',sim.holes.every(h=>h.state==='done')&&!audio.active&&times.length===nHoles&&audio.eventLog.filter(v=>v==='finish').length===1,'8本同時着座 / 完了音1回');
     check('B-01',Math.abs(audio.beatPeriod-.6)<1e-6&&!!audio.kick,'100 BPM / 0.600s');
     check('B-02',times.length===nHoles&&scheduled.length===1&&times.every(t=>t.target===target&&t.actual===times[0].actual&&Math.abs(t.target/t.period-Math.round(t.target/t.period))<1e-7)&&Math.abs(scheduled[0].target-scheduled[0].scheduled)<1e-7,'8本同一拍・同一描画フレーム・同一音声予約');
-    const starts=[...sim.startTimings],scheduledStarts=[...audio.scheduledStarts];check('B-08',starts.length===3&&scheduledStarts.length===3&&starts.every((s,i)=>Math.abs(s.target/s.period-Math.round(s.target/s.period))<1e-7&&s.actual-s.target>=-1e-8&&s.actual-s.target<.12&&Math.abs(scheduledStarts[i].target-s.target)<1e-7&&Math.abs(scheduledStarts[i].scheduled-s.target)<1e-7),'3回ともキックで始動 / 音声予約と描画');
+    const starts=[...sim.startTimings],scheduledStarts=[...audio.scheduledStarts];check('B-08',starts.length===3&&scheduledStarts.length===3&&starts.every((s,i)=>Math.abs(s.target/s.grid-Math.round(s.target/s.grid))<1e-7&&s.actual-s.target>=-1e-8&&s.actual-s.target<.12&&Math.abs(scheduledStarts[i].target-s.target)<1e-7&&Math.abs(scheduledStarts[i].scheduled-s.target)<1e-7),'3回とも16分音符グリッドで始動 / 音声予約と描画');
     await until(()=>sim.phase==='work',4000);check('T-08',sim.count===before+1&&sim.phase==='work'&&sim.holes.every(h=>h.state==='empty'),'完成数+1 / 新基板搬入');
+    const convey=[...audio.scheduledConveyors],exchange=[...sim.exchangeTimings];
+    check('B-11',starts.length===3&&starts.every(s=>s.latency>=.09&&s.latency<.288),'始動予約は押下から288ms未満');
+    check('B-12',convey.length===1&&audio.eventLog.filter(e=>e==='conveyor').length===1&&exchange.length===3&&exchange.every(e=>Math.abs(e.target/e.period-Math.round(e.target/e.period))<1e-7&&Math.abs(e.actual-e.target)<.12)&&Math.abs(convey[0].target-convey[0].scheduled)<1e-7&&Math.abs(convey[0].end-convey[0].scheduledEnd)<1e-7,'連続搬送音1回・搬出/搬入/到着の同期');
     check('B-03',sim.countByType.every((n,i)=>n===countsBefore[i]+(i===typeBefore?1:0))&&sim.boardIndex!==typeBefore,'種類別枚数と別基板');
     const shown=[...document.querySelectorAll('.board-num')].map(n=>Number(n.textContent));check('B-04',shown.every((v,i)=>v===sim.countByType[i])&&!document.getElementById('fastened'),'HUDは種類別枚数');
     let sound=document.getElementById('sound');if(audio.muted)sound.click();sound.click();await wait(180);let muted=audio.muted&&sound.getAttribute('aria-pressed')==='true'&&(!audio.master||audio.master.gain.value<.01);sound.click();await wait(180);check('T-11',muted&&!audio.muted&&(!audio.master||audio.master.gain.value>.05),'ミュート復帰');
@@ -407,7 +450,7 @@ header{padding-left:max(21px,calc(env(safe-area-inset-left) + 12px));padding-rig
     const beforeBeat=sim.holes[0].progress===0&&!audio.active;ev('pointerup',0,45);await wait(850);
     check('B-09',queued&&beforeBeat&&!sim.active&&!audio.active&&!audio.motor&&!audio.pendingStart&&!audio.pendingFinish&&!audio.pendingContact&&sim.holes[0].state==='placed'&&sim.holes[0].progress===0&&audio.scheduledStarts.length===priorStarts&&audio.scheduledFinishes.length===priorFinishes,'拍待ち中の指離しで回転・接触音・停止音の予約取消');
     x.selectBoard(0);report.textContent+='\nFPS: '+(window.__fps||'N/A')+' / audio: '+(audio.ctx?.state||'N/A')+'\nT-10/T-12: 未実施';
-    const save=document.createElement('button');save.textContent='検証画像保存';save.onclick=()=>{const a=document.createElement('a');a.href=screenshot;a.download='screw-simulator-v05-'+renderer.mode+'-playtest.png';a.click()};panel.append(save);const log=document.createElement('button');log.textContent='結果JSON保存';log.onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({results,fps:window.__fps,audio:audio.ctx?.state,beatPeriod:audio.beatPeriod,times,scheduled,starts,scheduledStarts,shapeCounts,viewport,counts:sim.countByType},null,2)],{type:'application/json'}));a.download='screw-simulator-v05-'+renderer.mode+'-browser-test.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};panel.append(log);const next=document.createElement('button');next.textContent='基板切替（確認用）';next.onclick=()=>x.selectBoard((sim.boardIndex+1)%4);panel.append(next);
+    window.__browserTestResult={results,fps:window.__fps,audio:audio.ctx?.state,beatPeriod:audio.beatPeriod,times,scheduled,starts,scheduledStarts,convey,exchange,shapeCounts,viewport,counts:sim.countByType};const save=document.createElement('button');save.textContent='検証画像保存';save.onclick=()=>{const a=document.createElement('a');a.href=screenshot;a.download='screw-simulator-v06-'+renderer.mode+'-playtest.png';a.click()};panel.append(save);const log=document.createElement('button');log.textContent='結果JSON保存';log.onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({results,fps:window.__fps,audio:audio.ctx?.state,beatPeriod:audio.beatPeriod,times,scheduled,starts,scheduledStarts,convey,exchange,shapeCounts,viewport,counts:sim.countByType},null,2)],{type:'application/json'}));a.download='screw-simulator-v06-'+renderer.mode+'-browser-test.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};panel.append(log);const next=document.createElement('button');next.textContent='基板切替（確認用）';next.onclick=()=>x.selectBoard((sim.boardIndex+1)%4);panel.append(next);
   }catch(e){check('ERROR',false,String(e));console.error(e)}};
 })();
 
